@@ -8,6 +8,8 @@ RUN apk add --no-cache tzdata
 WORKDIR /app
 
 COPY package*.json ./
+# xlsx 0.20.3 จาก SheetJS (ตัวบน npm มีช่องโหว่และไม่มีรุ่นแก้) เก็บไว้ใน repo — build ไม่ต้องต่อเว็บ SheetJS
+COPY vendor ./vendor
 
 RUN npm ci --only=production
 

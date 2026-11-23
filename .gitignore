@@ -3,3 +3,7 @@ node_modules/
 *.log
 .DS_Store
 uploads/
+
+# สำเนาฐานข้อมูล — มีข้อมูลพนักงานและรหัสผ่าน ห้ามขึ้น git
+/db_cem3.sql
+*.dump

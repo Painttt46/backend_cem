@@ -3,8 +3,13 @@ import multer from 'multer';
 import XLSX from 'xlsx';
 import pool from '../config/database.js';
 import { logAudit } from '../utils/auditHelper.js';
+import { requirePermission } from '../middleware/auth.js';
+import { PAGE_PROCUREMENT } from '../config/permissionKeys.js';
 
 const router = express.Router();
+
+// นำเข้า Excel ได้เฉพาะคนที่เข้าหน้า "จัดซื้อ" ได้ (เดิมแค่ login ก็ส่งไฟล์ให้ server แกะได้) — ตรวจก่อนรับไฟล์
+router.use(requirePermission(PAGE_PROCUREMENT));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 // ===== เดือนไทยสำหรับแปลงวันที่ เช่น "26 ส.ค. 69", "15 กรกฎาคม 2569" =====

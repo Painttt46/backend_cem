@@ -10,3 +10,7 @@ uploads/*
 !uploads/.gitkeep
 server.log
 *.log
+
+# เดิม COPY . . เอาสำเนาฐานข้อมูล 101 MB เข้า image ด้วย
+db_cem3.sql
+*.dump

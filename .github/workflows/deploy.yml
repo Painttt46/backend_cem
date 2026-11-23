@@ -11,15 +11,18 @@ jobs:
       - uses: actions/checkout@v4
 
       # AZURE_CLIENT_SECRET อยู่ในไฟล์ .env บน server เท่านั้น (ไม่อยู่ใน git / GitHub) — docker compose อ่านเองตอน up
-      # git rm --cached .env: ให้ git บน server เลิกยุ่งกับ .env (ไฟล์ยังอยู่) — pull ไม่ทับ/ไม่ลบ secret แม้ commit ยังมี .env
-      #   ถ้า .env ไม่อยู่ใน git แล้ว คำสั่งนี้ไม่ทำอะไร
+      # .env (secret จริง), db_cem3.sql (compose ผูกกับ postgres) และ server.log ต้องอยู่บน server แต่ไม่อยู่ใน git
+      #   ย้ายหลบไปไว้ใน .git ก่อน pull แล้วคืนที่เดิมเสมอแม้ pull ล้ม — ถ้าปล่อยไว้ git จะไม่ยอม pull ("untracked files would be removed")
+      #   ไม่มี .env หรือ db_cem3.sql หลังคืน = หยุด ไม่ up (secret หาย / postgres ผูกไฟล์ไม่ได้)
       - name: Deploy
         run: |
           echo "${{ secrets.ROOT_PASSWORD }}" | su -c "
             docker network create cem_network 2>/dev/null || true &&
-            cd /var/www/html/backend_cem &&
-            git checkout docker-compose.yml &&
-            (git rm -q --cached .env 2>/dev/null || true) &&
-            git pull origin develop &&
+            cd /var/www/html/backend_cem || exit 1;
+            git checkout docker-compose.yml || exit 1;
+            for f in .env db_cem3.sql server.log; do git rm -q --cached --ignore-unmatch \$f; if [ -f \$f ]; then mv -f \$f .git/keep_\$f; fi; done;
+            git pull origin develop; rc=\$?;
+            for f in .env db_cem3.sql server.log; do if [ -f .git/keep_\$f ]; then mv -f .git/keep_\$f \$f; fi; done;
+            [ \$rc -eq 0 ] && [ -f .env ] && [ -f db_cem3.sql ] &&
             docker compose up -d --build --remove-orphans
           " root
