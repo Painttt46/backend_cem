@@ -90,10 +90,18 @@ const round4 = (n) => Math.round((Number(n) || 0) * 10000) / 10000;
 // ใบที่อยู่ปีเดียวใช้ total_days ตรง ๆ / ใบคร่อมปีแบ่งตามเวลาทำงานจริงของแต่ละปี (ข้ามเสาร์-อาทิตย์และวันหยุด) โดยผลรวมเท่า total_days เสมอ
 export async function getLeaveDeductionsByYear(leaveId) {
   const head = await pool.query(`
-    SELECT EXTRACT(YEAR FROM start_datetime)::int AS start_year, EXTRACT(YEAR FROM end_datetime)::int AS end_year, total_days
+    SELECT user_id, to_char(start_datetime, 'YYYY-MM-DD HH24:MI:SS') AS s, to_char(end_datetime, 'YYYY-MM-DD HH24:MI:SS') AS e, total_days
     FROM leave_requests WHERE id = $1
   `, [leaveId]);
-  const { start_year: startYear, end_year: endYear, total_days: totalDays } = head.rows[0];
+  const row = head.rows[0];
+  return splitLeaveDaysByYear({ userId: row.user_id, start: row.s, end: row.e, totalDays: row.total_days });
+}
+
+// เหมือน getLeaveDeductionsByYear แต่รับค่าตรง ๆ — ใช้เช็กโควตาก่อนบันทึกใบลา (ใบยังไม่มีในตาราง)
+// start/end เป็นเวลาท้องถิ่น 'YYYY-MM-DD HH:MM[:SS]' (หรือ 'YYYY-MM-DDTHH:MM') แบบเดียวกับที่เก็บใน leave_requests
+export async function splitLeaveDaysByYear({ userId, start, end, totalDays }) {
+  const startYear = Number(String(start).slice(0, 4));
+  const endYear = Number(String(end).slice(0, 4));
   const total = round4(totalDays);
   if (startYear === endYear) return { [startYear]: total };
 
@@ -105,7 +113,7 @@ export async function getLeaveDeductionsByYear(leaveId) {
                GREATEST(EXTRACT(EPOCH FROM (LEAST(b.e1, h.ls) - GREATEST(b.s1, h.ws))), 0)
              + GREATEST(EXTRACT(EPOCH FROM (LEAST(b.e1, h.we) - GREATEST(b.s1, h.le))), 0)
              )::float AS seconds
-      FROM leave_requests l
+      FROM (SELECT $1::int AS user_id, $2::timestamp AS start_datetime, $3::timestamp AS end_datetime) l
       JOIN users u ON u.id = l.user_id
       LEFT JOIN user_work_hours uw ON uw.user_id = u.id
       LEFT JOIN role_work_hours rw ON rw.role = u.role
@@ -118,10 +126,10 @@ export async function getLeaveDeductionsByYear(leaveId) {
         SELECT GREATEST(CASE WHEN d::date = l.start_datetime::date THEN l.start_datetime::time ELSE h.ws END, h.ws) AS s1,
                LEAST(CASE WHEN d::date = l.end_datetime::date THEN l.end_datetime::time ELSE h.we END, h.we) AS e1
       ) b
-      WHERE l.id = $1 AND EXTRACT(ISODOW FROM d) < 6
+      WHERE EXTRACT(ISODOW FROM d) < 6
         AND NOT EXISTS (SELECT 1 FROM holidays x WHERE x.holiday_date = d::date)
       GROUP BY 1 ORDER BY 1
-    `, [leaveId]);
+    `, [userId, String(start).replace('T', ' '), String(end).replace('T', ' ')]);
     perYear = result.rows.filter(r => r.seconds > 0);
   } catch (error) {
     console.error('[leave] แบ่งวันลาตามปีไม่สำเร็จ:', error.message);
@@ -137,6 +145,26 @@ export async function getLeaveDeductionsByYear(leaveId) {
     assigned = round4(assigned + days);
   });
   return deductions;
+}
+
+// วันลาที่ยื่นแล้วแต่ยังไม่อนุมัติครบ (รอขั้น 1 / ขั้น 2) ของปีนั้น — กันโควตาไว้ ยื่นเกินโควตาไม่ได้
+// (โควตา "ใช้ไป" บวกตอนอนุมัติขั้นสุดท้ายเท่านั้น เดิมจึงยื่นใบใหม่ซ้อนใบที่ยังรออนุมัติจนเกินโควตาได้)
+// ใบคร่อมปีนับเฉพาะส่วนของปีนั้น
+export async function getPendingLeaveDays(userId, leaveType, year) {
+  const result = await pool.query(`
+    SELECT user_id, total_days,
+           to_char(start_datetime, 'YYYY-MM-DD HH24:MI:SS') AS s, to_char(end_datetime, 'YYYY-MM-DD HH24:MI:SS') AS e,
+           EXTRACT(YEAR FROM start_datetime)::int AS sy, EXTRACT(YEAR FROM end_datetime)::int AS ey
+    FROM leave_requests
+    WHERE user_id = $1 AND leave_type = $2 AND status IN ('pending', 'pending_level2')
+      AND EXTRACT(YEAR FROM start_datetime) <= $3 AND EXTRACT(YEAR FROM end_datetime) >= $3
+  `, [userId, leaveType, year]);
+  let pending = 0;
+  for (const r of result.rows) {
+    if (r.sy === r.ey) pending += Number(r.total_days) || 0;
+    else pending += Number((await splitLeaveDaysByYear({ userId: r.user_id, start: r.s, end: r.e, totalDays: r.total_days }))[year]) || 0;
+  }
+  return round4(pending);
 }
 
 // โควตาตั้งต้นของประเภทหนึ่ง (ใช้ตอนต้องสร้างแถวให้คนที่ยังไม่มีแถวของประเภทนั้น) — เดิมเขียนตายไว้ 10 วัน

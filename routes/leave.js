@@ -4,7 +4,7 @@ import { TEAMS_WEBHOOKS } from '../config/teams.js';
 import jwt from 'jsonwebtoken';
 import pool from '../config/database.js';
 import { postToTeams } from '../utils/teamsWebhook.js';
-import { initUserLeaveQuotas, ensureLeaveQuotasForYear, ensureFutureQuotaRow, getLeaveDeductionsByYear } from '../utils/leaveQuota.js';
+import { initUserLeaveQuotas, ensureLeaveQuotasForYear, ensureFutureQuotaRow, getLeaveDeductionsByYear, splitLeaveDaysByYear, getPendingLeaveDays } from '../utils/leaveQuota.js';
 import { sendLeaveNotificationEmail } from '../services/emailService.js';
 import { logAudit } from '../utils/auditHelper.js';
 import { requireRole, requirePermission } from '../middleware/auth.js';
@@ -368,6 +368,9 @@ async function getLeaveQuotaFromDB(userId, leaveType) {
   return result.rows[0].annual_quota;
 }
 
+// ล็อกระดับ DB ระหว่างรับใบลาของพนักงานคนเดียวกัน (ตัวเลขประจำงานนี้ ใช้ร่วมกับ user id)
+const LEAVE_SUBMIT_LOCK = 4207;
+
 // Calculate remaining leave days for user (updated to use database)
 async function calculateRemainingLeave(userId, leaveType, currentYear = new Date().getFullYear()) {
   // Get quota and used_days from database
@@ -377,12 +380,27 @@ async function calculateRemainingLeave(userId, leaveType, currentYear = new Date
     WHERE user_id = $1 AND leave_type = $2 AND year = $3
   `, [userId, leaveType, currentYear]);
 
-  if (quotaResult.rows.length === 0) {
-    return { quota: 0, usedDays: 0, remainingDays: 0, remainingHours: 0, quotaHours: 0, usedHours: 0 };
+  let quotaRow = quotaResult.rows[0];
+  let estimated = false;
+  if (!quotaRow && Number(currentYear) > new Date().getFullYear()) {
+    // ปีหน้าที่ยังไม่ได้เตรียมโควตา: ใช้โควตาปีล่าสุดของคนนั้น — แบบเดียวกับที่ ensureFutureQuotaRow สร้างให้ตอนอนุมัติ
+    const latest = await pool.query(`
+      SELECT annual_quota FROM user_leave_quotas
+      WHERE user_id = $1 AND leave_type = $2 AND year < $3
+      ORDER BY year DESC LIMIT 1
+    `, [userId, leaveType, currentYear]);
+    if (latest.rows[0]) {
+      quotaRow = { annual_quota: latest.rows[0].annual_quota, used_days: 0 };
+      estimated = true;
+    }
   }
 
-  const quota = quotaResult.rows[0].annual_quota || 0;
-  let usedDays = quotaResult.rows[0].used_days;
+  if (!quotaRow) {
+    return { quota: 0, usedDays: 0, remainingDays: 0, remainingHours: 0, quotaHours: 0, usedHours: 0, pendingDays: 0, pendingHours: 0, availableDays: 0, availableHours: 0 };
+  }
+
+  const quota = quotaRow.annual_quota || 0;
+  let usedDays = quotaRow.used_days;
 
   // If used_days is null, calculate from approved leave requests
   if (usedDays === null || usedDays === undefined) {
@@ -404,10 +422,18 @@ async function calculateRemainingLeave(userId, leaveType, currentYear = new Date
   const usedNum = r4(usedDays);
   const remainingDays = r4(quotaNum - usedNum);
   const hoursPerDay = 8;
+  // remainingDays = โควต้า − อนุมัติแล้ว (ความหมายเดิม: หน้าจัดการโควตาใช้คำนวณ "ใช้ไป") / availableDays = หักใบที่รออนุมัติด้วย (ใช้ตอนยื่นใบลา)
+  const pendingDays = await getPendingLeaveDays(userId, leaveType, currentYear);
+  const availableDays = Math.max(0, r4(remainingDays - pendingDays));
 
   return {
     quota: quotaNum,
     usedDays: usedNum,
+    pendingDays,
+    pendingHours: r4(pendingDays * hoursPerDay),
+    availableDays,
+    availableHours: r4(availableDays * hoursPerDay),
+    estimated,
     remainingDays: Math.max(0, remainingDays),
     quotaHours: r4(quotaNum * hoursPerDay),
     usedHours: r4(usedNum * hoursPerDay),
@@ -869,19 +895,25 @@ router.put('/quota/:userId/:leaveType', requirePermission(PAGE_LEAVE_MANAGEMENT)
 router.get('/quota/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
-    const currentYear = new Date().getFullYear();
+    const thisYear = new Date().getFullYear();
+    // ?year= โควตาของปีที่จะลา (ฟอร์มส่งปีของวันเริ่มลา) — ลาปีหน้าในเดือนธันวาคมต้องดูโควตาปีหน้า ไม่ใช่ปีนี้
+    const requestedYear = Number(req.query.year);
+    const currentYear = Number.isInteger(requestedYear) && requestedYear >= thisYear - 2 && requestedYear <= thisYear + 1 ? requestedYear : thisYear;
 
-    // Get all leave types for this user from database
-    const result = await pool.query(`
-      SELECT DISTINCT leave_type 
-      FROM user_leave_quotas 
+    // ประเภทการลาของปีนั้น (ปีหน้าที่ยังไม่ได้เตรียมโควตาใช้ประเภทของปีนี้)
+    let result = await pool.query(`
+      SELECT DISTINCT leave_type
+      FROM user_leave_quotas
       WHERE user_id = $1 AND year = $2
     `, [userId, currentYear]);
+    if (result.rows.length === 0 && currentYear > thisYear) {
+      result = await pool.query('SELECT DISTINCT leave_type FROM user_leave_quotas WHERE user_id = $1 AND year = $2', [userId, thisYear]);
+    }
 
     const quotaData = {};
 
     for (const row of result.rows) {
-      quotaData[row.leave_type] = await calculateRemainingLeave(userId, row.leave_type);
+      quotaData[row.leave_type] = await calculateRemainingLeave(userId, row.leave_type, currentYear);
     }
 
     res.json(quotaData);
@@ -1231,54 +1263,74 @@ router.post('/', async (req, res) => {
       userId = Number(targetUserId);
     }
 
-    // ใบลาทับช่วงเวลากับใบลาเดิมของคนเดียวกัน (ที่ยังไม่ถูกปฏิเสธ/ยกเลิก) → ไม่รับ
-    // เดิมยื่นซ้ำได้ (กดส่งซ้ำ / HR ยื่นย้อนหลังทับใบที่มีอยู่) แล้วอนุมัติทั้งคู่ = ตัดโควตาซ้ำ
+    // ยื่นพร้อมกันหลายใบของคนเดียวกัน (กดส่งซ้ำ / หลายแท็บ) ต้องตรวจทีละใบ — ไม่งั้นทุกใบเห็นโควตาเดิมแล้วผ่านทั้งหมด
+    // ล็อกต่อพนักงานจนบันทึกเสร็จ (ปลดเองตอน COMMIT/ROLLBACK)
     await ensureTotalDaysPrecision();
-    const overlapResult = await pool.query(`
-      SELECT id, status,
-        to_char(start_datetime, 'DD/MM/') || (EXTRACT(YEAR FROM start_datetime)::int + 543) || to_char(start_datetime, ' HH24:MI') AS s,
-        to_char(end_datetime, 'DD/MM/') || (EXTRACT(YEAR FROM end_datetime)::int + 543) || to_char(end_datetime, ' HH24:MI') AS e
-      FROM leave_requests
-      WHERE user_id = $1 AND status IN ('pending', 'pending_level2', 'approved', 'cancel')
-        AND start_datetime < $3::timestamp AND $2::timestamp < end_datetime
-      ORDER BY start_datetime
-      LIMIT 1
-    `, [userId, start_datetime, end_datetime]);
-    if (overlapResult.rows.length > 0) {
-      const o = overlapResult.rows[0];
-      const statusText = { pending: 'รออนุมัติ', pending_level2: 'รออนุมัติขั้นที่ 2', approved: 'อนุมัติแล้ว', cancel: 'รออนุมัติยกเลิก' }[o.status] || o.status;
-      return res.status(409).json({
-        error: `ช่วงเวลานี้ทับกับใบลาที่มีอยู่แล้ว (#${o.id} ${o.s} – ${o.e}, ${statusText})`,
-        conflictLeaveId: o.id
-      });
-    }
+    const client = await pool.connect();
+    let result;
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock($1, $2)', [LEAVE_SUBMIT_LOCK, Number(userId)]);
 
-    // ดึงข้อมูล user จาก database
-    const userResult = await pool.query(
-      'SELECT firstname, lastname, position, department FROM users WHERE id = $1',
-      [userId]
-    );
+      // ใบลาทับช่วงเวลากับใบลาเดิมของคนเดียวกัน (ที่ยังไม่ถูกปฏิเสธ/ยกเลิก) → ไม่รับ
+      // เดิมยื่นซ้ำได้ (กดส่งซ้ำ / HR ยื่นย้อนหลังทับใบที่มีอยู่) แล้วอนุมัติทั้งคู่ = ตัดโควตาซ้ำ
+      const overlapResult = await client.query(`
+        SELECT id, status,
+          to_char(start_datetime, 'DD/MM/') || (EXTRACT(YEAR FROM start_datetime)::int + 543) || to_char(start_datetime, ' HH24:MI') AS s,
+          to_char(end_datetime, 'DD/MM/') || (EXTRACT(YEAR FROM end_datetime)::int + 543) || to_char(end_datetime, ' HH24:MI') AS e
+        FROM leave_requests
+        WHERE user_id = $1 AND status IN ('pending', 'pending_level2', 'approved', 'cancel')
+          AND start_datetime < $3::timestamp AND $2::timestamp < end_datetime
+        ORDER BY start_datetime
+        LIMIT 1
+      `, [userId, start_datetime, end_datetime]);
+      if (overlapResult.rows.length > 0) {
+        const o = overlapResult.rows[0];
+        const statusText = { pending: 'รออนุมัติ', pending_level2: 'รออนุมัติขั้นที่ 2', approved: 'อนุมัติแล้ว', cancel: 'รออนุมัติยกเลิก' }[o.status] || o.status;
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          error: `ช่วงเวลานี้ทับกับใบลาที่มีอยู่แล้ว (#${o.id} ${o.s} – ${o.e}, ${statusText})`,
+          conflictLeaveId: o.id
+        });
+      }
 
-    if (userResult.rows.length === 0) {
-      return res.status(404).json({ error: 'User not found' });
-    }
+      // ดึงข้อมูล user จาก database
+      const userResult = await client.query(
+        'SELECT firstname, lastname, position, department FROM users WHERE id = $1',
+        [userId]
+      );
 
-    const user = userResult.rows[0];
-    const employee_name = `${user.firstname} ${user.lastname}`;
-    const employee_position = user.position || 'ไม่ระบุตำแหน่ง';
+      if (userResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'User not found' });
+      }
 
-    const result = await pool.query(`
-      INSERT INTO leave_requests (
+      // โควตาที่ใช้ได้ = โควต้า − อนุมัติแล้ว − ใบที่ยังรออนุมัติ (ต่อปีของวันลา)
+      const quotaError = await checkQuotaForNewLeave(userId, leave_type, start_datetime, end_datetime, total_days);
+      if (quotaError) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: quotaError, code: 'QUOTA_EXCEEDED' });
+      }
+
+      result = await client.query(`
+        INSERT INTO leave_requests (
+          leave_type, start_datetime, end_datetime, total_days, reason,
+          has_delegation, delegate_name, delegate_position, delegate_department,
+          delegate_contact, work_details, attachments, user_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) 
+        RETURNING *
+      `, [
         leave_type, start_datetime, end_datetime, total_days, reason,
-        has_delegation, delegate_name, delegate_position, delegate_department,
-        delegate_contact, work_details, attachments, user_id
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) 
-      RETURNING *
-    `, [
-      leave_type, start_datetime, end_datetime, total_days, reason,
-      has_delegation || false, delegate_name, delegate_position, delegate_department,
-      delegate_contact, work_details, JSON.stringify(attachments || []), userId
-    ]);
+        has_delegation || false, delegate_name, delegate_position, delegate_department,
+        delegate_contact, work_details, JSON.stringify(attachments || []), userId
+      ]);
+      await client.query('COMMIT');
+    } catch (txError) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw txError;
+    } finally {
+      client.release();
+    }
 
     // Get created data with user info for Teams notification
     const createdResult = await pool.query(`
@@ -1313,6 +1365,32 @@ router.post('/', async (req, res) => {
     res.status(500).json({ error: 'ไม่สามารถบันทึกคำขอลาได้' });
   }
 });
+
+// เช็กโควตาก่อนรับใบลาใหม่ — คืนข้อความ error ภาษาไทย หรือ null ถ้าผ่าน
+// ใบคร่อมปีเช็กแต่ละปีตามวันที่ตกในปีนั้น (สูตรเดียวกับตอนตัดโควตาเมื่ออนุมัติ)
+async function checkQuotaForNewLeave(userId, leaveType, start, end, totalDays) {
+  const perYear = await splitLeaveDaysByYear({ userId, start, end, totalDays });
+  const thisYear = new Date().getFullYear();
+  const fmt = (n) => String(Math.round(Number(n) * 100) / 100);
+  for (const [yearText, days] of Object.entries(perYear)) {
+    const year = Number(yearText);
+    // พนักงานที่ยังไม่มีแถวโควตาปีนี้ (เช่น เพิ่งเพิ่มเข้าระบบ) — สร้างตามประเภทการลาที่ใช้จริง เหมือนหน้าโควตา
+    if (year === thisYear) {
+      const hasRow = await pool.query('SELECT 1 FROM user_leave_quotas WHERE user_id = $1 AND year = $2 LIMIT 1', [userId, year]);
+      if (hasRow.rows.length === 0) await initUserLeaveQuotas(userId, year);
+    }
+    const q = await calculateRemainingLeave(userId, leaveType, year);
+    if (Number(days) > q.availableDays + 0.0001) {
+      const yearText = year === thisYear ? '' : ` ปี ${year + 543}`;
+      const label = getLeaveTypeLabel(leaveType);
+      if (q.quota <= 0) return `ไม่มีโควต้า${label}${yearText}`;
+      return `โควต้า${label}${yearText} ใช้ได้อีก ${fmt(q.availableDays)} วัน`
+        + (q.pendingDays > 0 ? ` (คงเหลือ ${fmt(q.remainingDays)} วัน หักใบที่รออนุมัติอยู่ ${fmt(q.pendingDays)} วันแล้ว)` : '')
+        + ` แต่ใบนี้ใช้ ${fmt(days)} วัน`;
+    }
+  }
+  return null;
+}
 
 // Update leave status
 router.put('/:id/status', async (req, res) => {
