@@ -1196,6 +1196,18 @@ router.get('/', async (req, res) => {
     // columns ของการขอยกเลิกต้องมีก่อน select (รันครั้งเดียวต่อโปรเซส)
     await ensureCancelColumns();
 
+    // ตัวกรองเสริมสำหรับปฏิทินรายคน: ใบลาของคนนั้นที่ทับช่วงวันที่ — ไม่ส่งมา = ทุกใบเหมือนเดิม
+    const { user_id: filterUserId, from, to } = req.query;
+    const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    if ((filterUserId !== undefined && !/^\d+$/.test(String(filterUserId))) || (from !== undefined && !isDate(from)) || (to !== undefined && !isDate(to))) {
+      return res.status(400).json({ error: 'user_id / from / to ไม่ถูกต้อง' });
+    }
+    const conditions = [];
+    const params = [];
+    if (filterUserId !== undefined) { params.push(Number(filterUserId)); conditions.push(`l.user_id = $${params.length}`); }
+    if (from) { params.push(from); conditions.push(`l.end_datetime >= $${params.length}::date`); }
+    if (to) { params.push(to); conditions.push(`l.start_datetime < $${params.length}::date + 1`); }
+
     const result = await pool.query(`
       SELECT 
         l.id, l.user_id, l.leave_type, l.start_datetime, l.end_datetime, l.total_days, l.reason,
@@ -1213,8 +1225,9 @@ router.get('/', async (req, res) => {
         u.role as employee_role
       FROM leave_requests l
       LEFT JOIN users u ON l.user_id = u.id
+      ${conditions.length ? 'WHERE ' + conditions.join(' AND ') : ''}
       ORDER BY l.created_at DESC
-    `);
+    `, params);
     // พนักงานทั่วไปเห็นได้แค่ใครลาวันไหน เพื่อวางแผนงาน — เหตุผล, ไฟล์แนบ และผู้รับงานแทนเป็นข้อมูลส่วนบุคคล (เช่น อาการป่วย)
     const access = await getLeaveDetailAccess(req.user);
     res.json(result.rows.map(leave => (

@@ -594,7 +594,12 @@ router.post('/check-missing', async (req, res) => {
 //Get all daily work records with task details
 router.get('/', async (req, res) => {
   try {
-    const { date, task_id } = req.query;
+    const { date, task_id, user_id, from, to } = req.query;
+    // ตัวกรองเสริมสำหรับปฏิทินรายคน (หน้าต่างข้อมูลผู้ใช้) — ไม่ส่งมา = ทุกคนทุกวันเหมือนเดิม
+    const isDate = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    if ((user_id !== undefined && !/^\d+$/.test(String(user_id))) || (from !== undefined && !isDate(from)) || (to !== undefined && !isDate(to))) {
+      return res.status(400).json({ error: 'user_id / from / to ไม่ถูกต้อง' });
+    }
 
     let query = `
       WITH ${STEP_WORK_CTE}
@@ -660,6 +665,21 @@ router.get('/', async (req, res) => {
     if (task_id) {
       conditions.push(`dwr.task_id = $${params.length + 1}`);
       params.push(task_id);
+    }
+
+    if (user_id !== undefined) {
+      conditions.push(`dwr.user_id = $${params.length + 1}`);
+      params.push(Number(user_id));
+    }
+
+    if (from) {
+      conditions.push(`dwr.work_date >= $${params.length + 1}::date`);
+      params.push(from);
+    }
+
+    if (to) {
+      conditions.push(`dwr.work_date <= $${params.length + 1}::date`);
+      params.push(to);
     }
 
     if (conditions.length > 0) {
